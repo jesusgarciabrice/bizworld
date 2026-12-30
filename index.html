@@ -938,6 +938,13 @@ function ensureGameState(g){
     if(!s.id) s.id=genId();
     if(!s.product&&s.name) s.product=s.name;
     if(!s.name&&s.product) s.name=s.product;
+    if(s.cogs===undefined){
+      const recorded=g.sales.find(v=>v.id===s.id)||
+        g.sales.find(v=>v.day===g.day && v.product===s.product && v.qty===s.qty && (v.total??v.revenue)===(s.total??s.revenue));
+      const prod=g.products.find(p=>p.id===s.productId||p.name===s.product);
+      s.unitCost=s.unitCost??recorded?.unitCost??prod?.cost??0;
+      s.cogs=recorded?.cogs??s.unitCost*(s.qty??0);
+    }
     return s;
   });
   // Sincronizar todayIncome desde todaySales si hay discrepancia
@@ -957,14 +964,14 @@ function getFinancialMetrics(){
   // Ingresos de días CERRADOS (history)
   const closedRevenue=g.history.reduce((a,h)=>a+(h.revenue||h.income||0),0);
   // Costo de ventas de días cerrados
-  const closedCOGS=g.history.reduce((a,h)=>a+(h.cogs||0),0);
+  const closedCOGS=g.history.reduce((a,h)=>a+(h.cogs??getSaleTotals(g.sales.filter(s=>s.day===h.day)).cogs),0);
   // Gastos operativos REALES (solo días cerrados, usando el gasto registrado en ese día)
   const closedExpenses=g.history.reduce((a,h)=>a+(h.operatingExpenses||h.expense||0),0);
 
   // Ingresos del día ACTUAL (no cerrado)
   const todayRevenue=g.todayIncome||0;
   // COGS del día actual
-  const todayCOGS=g.todaySales.reduce((a,s)=>a+(s.cogs||(s.unitCost||0)*(s.qty||0)),0);
+  const todayCOGS=getSaleTotals(g.todaySales).cogs;
 
   // Totales
   const totalRevenue=closedRevenue+todayRevenue;
@@ -975,8 +982,8 @@ function getFinancialMetrics(){
   const netProfit=grossProfit-totalOperatingExpenses;
   const grossMargin=totalRevenue>0?((grossProfit/totalRevenue)*100):0;
   const netMargin=totalRevenue>0?((netProfit/totalRevenue)*100):0;
-  const capitalInicial=g.capitalInicial||g.capital||0;
-  const roi=capitalInicial>0?((netProfit/capitalInicial)*100):0;
+  const capitalInicial=getInitialCapital();
+  const roi=getReturnOnCapital(netProfit);
   const totalSalesCount=g.sales.length;
   const daysClosed=g.history.length;
   const currentDay=g.day||1;
@@ -995,7 +1002,7 @@ function getFinancialMetrics(){
     // Márgenes
     grossMargin: +grossMargin.toFixed(1),
     netMargin: +netMargin.toFixed(1),
-    roi: +roi.toFixed(1),
+    roi,
     // Conteos
     totalSalesCount, daysClosed, currentDay,
   };
@@ -1626,6 +1633,7 @@ function launchApp(badgeName, welcomeTitle){
     const initial=(currentUser.name||currentUser.email||'U')[0].toUpperCase();
     av.childNodes[0].textContent=initial;
   }
+  document.getElementById('undoDayBtn').style.display=G._lastSnapshot?'inline-flex':'none';
   updateTopDay(); SaleCart=[]; buildSaleForm(); buildBuyForm(); renderAll(); showPage('dashboard');
 }
 
@@ -1635,7 +1643,7 @@ function goToLanding(){
   G={};
   document.getElementById('app').style.display='none';
   showLanding();
-  toast('Tu negocio quedó guardado. Puedes volver a él cuando quieras.');
+  toast(currentUser?.uid==='demo'?'Modo demo: el progreso no se guarda.':'Tu negocio quedó guardado. Puedes volver a él cuando quieras.');
 }
 
 // ══════════════════ AGREGAR PRODUCTO ══════════════════
@@ -1956,7 +1964,7 @@ function nextDay(fixedOverride){
   _closingDay=true;
   // Calcular métricas del día a cerrar
   const dayRevenue=G.todayIncome||0;
-  const dayCOGS=G.todaySales.reduce((a,s)=>a+(s.cogs||(s.unitCost||0)*(s.qty||0)),0);
+  const dayCOGS=getSaleTotals(G.todaySales).cogs;
   const dayGrossProfit=dayRevenue-dayCOGS;
   const dayNetProfit=dayGrossProfit-expenses;
   // Guardar snapshot ANTES de modificar
@@ -2392,7 +2400,7 @@ function renderStats(){
     <div class="stat-card"><div class="stat-label">Ventas de hoy</div><div class="stat-value">${fmtK(m.todayRevenue)}</div><div class="stat-sub">Día ${m.currentDay} — en curso</div></div>
     <div class="stat-card"><div class="stat-label">Catálogo</div><div class="stat-value">${catCount}</div><div class="stat-sub">${stockRefs} con stock disponible</div></div>
     <div class="stat-card"><div class="stat-label">Día actual / Días cerrados</div><div class="stat-value">${m.currentDay}</div><div class="stat-sub">${m.daysClosed} días cerrados</div></div>
-    <div class="stat-card"><div class="stat-label">Ganancia del negocio</div><div class="stat-value" style="color:${m.netProfit>=0?'var(--teal)':'#e57373'}">${fmtK(m.netProfit)}</div><div class="${m.netProfit>=0?'stat-up':'stat-down'}">${m.netProfit>=0?'▲ Estás ganando':'▼ Estás perdiendo'}</div></div>`;
+    <div class="stat-card"><div class="stat-label">Ganancia del negocio</div><div class="stat-value" style="color:${m.netProfit>=0?'var(--teal)':'#e57373'}">${fmtK(m.netProfit)}</div><div class="${m.netProfit>=0?'stat-up':'stat-down'}">${m.netProfit>0?'▲ Estás ganando':m.netProfit<0?'▼ Estás perdiendo':'Sin ganancia ni pérdida'}</div></div>`;
 }
 
 function renderAlerts(){
@@ -2452,7 +2460,7 @@ function renderFinStats(){
     <div class="stat-card"><div class="stat-label">Ganancia antes de gastos ${tip('Es cuánto te queda después de descontar solo el costo de lo que vendiste — todavía SIN restar arriendo, servicios ni gastos del negocio.')}</div><div class="stat-value" style="color:${m.grossProfit>=0?'var(--teal)':'#e57373'}">${fmtK(m.grossProfit)}</div><div class="stat-sub">De cada $100 que vendes, te quedan $${m.grossMargin} antes de gastos</div></div>
     <div class="stat-card"><div class="stat-label">Gastos del negocio ${tip('Es lo que gastas para mantener el negocio funcionando — arriendo, servicios, internet — sin importar si vendiste mucho, poco o nada. Solo cuenta los días que ya cerraste.')}</div><div class="stat-value">${fmtK(m.totalOperatingExpenses)}</div><div class="stat-sub">Solo días ya cerrados</div></div>
     <div class="stat-card"><div class="stat-label">Ganancia final ${tip('El número MÁS importante: lo que de verdad te queda después de pagar todo — el producto y los gastos del negocio juntos. Si es positivo, vas ganando.')}</div><div class="stat-value" style="color:${m.netProfit>=0?'var(--teal)':'#e57373'}">${fmtK(m.netProfit)}</div><div class="stat-sub">De cada $100 que vendes, te quedan $${m.netMargin} de ganancia real</div></div>
-    <div class="stat-card"><div class="stat-label">Retorno de tu inversión ${tip('Te dice qué tan bien está rindiendo la plata con la que empezaste el negocio. Se calcula: (Ganancia final ÷ Capital inicial) × 100.')}</div><div class="stat-value">${m.roi}%</div><div class="stat-sub">Cuánto has recuperado de lo que invertiste</div></div>`;
+    <div class="stat-card"><div class="stat-label">Retorno de tu inversión ${tip('Te dice qué tan bien está rindiendo la plata con la que empezaste el negocio. Se calcula: (Ganancia final ÷ Capital inicial) × 100.')}</div><div class="stat-value">${m.roi===null?'No aplica':m.roi+'%'}</div><div class="stat-sub">Cuánto has recuperado de lo que invertiste</div></div>`;
   if(window.initTooltips) initTooltips();
   const ctx=document.getElementById('finChart').getContext('2d');
   if(finChartInst) finChartInst.destroy();
@@ -2463,27 +2471,48 @@ function renderFinStats(){
   finChartInst=new Chart(ctx,{type:'bar',data:{labels,datasets:[{label:'Total vendido',data:incs,backgroundColor:'rgba(42,157,143,0.7)',borderRadius:6},{label:'Ganancia final',data:profits,backgroundColor:'rgba(82,214,138,0.85)',borderRadius:6}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'top'}},scales:{y:{beginAtZero:true,grid:{color:'rgba(0,0,0,0.04)'}},x:{grid:{display:false}}}}});
 }
 
-function saveProjection(){
-  const daysVal=document.getElementById('projPeriod')?.value;
-  const days=parseInt(daysVal);
-  if(!daysVal||isNaN(days)||days<=0){ toast('Primero escribe cuántos días quieres proyectar.'); return; }
-  const inputVal=parseMoneyInput(document.getElementById('projSales'));
-  const totalDays=Math.max(G.history?.length||1,1);
-  const totalSales=(G.sales||[]).reduce((a,s)=>a+s.total,0)+(G.todayIncome||0);
-  const avgDailySales=totalSales/totalDays;
-  const dailySales=(inputVal>0)?inputVal:avgDailySales;
-  const name=document.getElementById('projName')?.value.trim()||`Escenario ${new Date().toLocaleDateString('es-CO')}`;
+// Estimación única para mostrar y guardar. El costo de mercancía se calcula
+// con la proporción costo/ventas observada o, si es un negocio nuevo, del catálogo.
+function calculateProjection(days){
+  const sales=getSaleTotals(G.sales||[]);
+  const daysRecorded=Math.max((G.history?.length||0)+((G.todaySales?.length||0)>0?1:0),1);
+  const avgDailySales=sales.revenue/daysRecorded;
+  const input=document.getElementById('projSales');
+  const manual=!!input?.value.trim();
+  const dailySales=manual?parseMoneyInput(input):avgDailySales;
   const dailyExpenses=G.expenses||0;
+  let costRate=null, costSource='No hay datos de costos';
+  if(sales.revenue>0){
+    costRate=sales.cogs/sales.revenue;
+    costSource='ventas registradas';
+  } else {
+    const priced=(G.products||[]).filter(p=>Number(p.price)>0&&Number.isFinite(Number(p.cost))&&Number(p.cost)>=0);
+    const prices=priced.reduce((a,p)=>a+Number(p.price),0);
+    if(prices>0){
+      costRate=priced.reduce((a,p)=>a+Number(p.cost),0)/prices;
+      costSource='precios y costos del catálogo (una unidad de cada producto)';
+    }
+  }
+  if(costRate===null&&dailySales>0) return null;
+  const dailyCogs=dailySales*(costRate??0);
   const projIncome=dailySales*days;
+  const projCogs=dailyCogs*days;
   const projExpenses=dailyExpenses*days;
-  const projProfit=projIncome-projExpenses;
-  const roi=projExpenses>0?((projProfit/projExpenses)*100).toFixed(1):0;
+  const projProfit=projIncome-projCogs-projExpenses;
+  return {dailySales,avgDailySales,manual,dailyExpenses,dailyCogs,costRate,costSource,projIncome,projCogs,projExpenses,projProfit,roi:getReturnOnCapital(projProfit)};
+}
+
+function saveProjection(){
+  const days=Number(document.getElementById('projPeriod')?.value);
+  if(!Number.isSafeInteger(days)||days<=0){ toast('Primero escribe un número entero de días mayor que 0.'); return; }
+  const result=calculateProjection(days);
+  if(!result){ toast('Registra un producto con precio y costo para estimar tu ganancia.'); return; }
+  const name=document.getElementById('projName')?.value.trim()||`Escenario ${new Date().toLocaleDateString('es-CO')}`;
   const periodLabels={15:'15 días',30:'1 mes',60:'2 meses',90:'3 meses',180:'6 meses',365:'1 año'};
   const scenario={
-    id:Date.now(), name, days,
+    id:Date.now(),name,days,projectionVersion:2,
     periodLabel:periodLabels[days]||`${days} días`,
-    dailySales, dailyExpenses,
-    projIncome, projExpenses, projProfit, roi,
+    ...result,
     savedAt:new Date().toLocaleDateString('es-CO',{day:'numeric',month:'short',year:'numeric'})
   };
   if(!G.projections) G.projections=[];
@@ -2519,10 +2548,11 @@ function renderSavedProjections(){
         <div style="background:var(--card);border:1.5px solid var(--border-card);border-radius:14px;padding:1.2rem;position:relative">
           <button onclick="deleteProjection(${p.id})" style="position:absolute;top:10px;right:10px;background:none;border:1px solid #e57373;color:#e57373;border-radius:6px;padding:2px 8px;font-size:0.75rem;cursor:pointer">Eliminar</button>
           <div style="display:flex;align-items:center;gap:0.8rem;margin-bottom:0.8rem;flex-wrap:wrap">
-            <span style="font-family:'Syne',sans-serif;font-weight:700;color:var(--navy);font-size:1rem">${p.name}</span>
+            <span style="font-family:'Syne',sans-serif;font-weight:700;color:var(--navy);font-size:1rem">${escapeHTML(p.name)}</span>
             <span style="background:rgba(42,157,143,0.1);color:var(--teal);font-size:0.75rem;padding:2px 10px;border-radius:99px;font-weight:600">${p.periodLabel}</span>
             <span style="font-size:0.75rem;color:var(--muted)">Guardado el ${p.savedAt}</span>
           </div>
+          ${p.projectionVersion!==2?`<p style="font-size:0.82rem;color:var(--muted);margin-bottom:0.7rem">Escenario anterior: se guardó sin descontar el costo de los productos. Créalo de nuevo para obtener la ganancia corregida.</p>`:''}
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:0.8rem">
             <div style="text-align:center;padding:0.6rem;background:rgba(42,157,143,0.06);border-radius:8px">
               <div style="font-size:0.7rem;color:var(--muted);margin-bottom:0.2rem">VENTAS DIARIAS</div>
@@ -2533,16 +2563,20 @@ function renderSavedProjections(){
               <div style="font-weight:700;color:var(--navy)">${fmtK(p.projIncome)}</div>
             </div>
             <div style="text-align:center;padding:0.6rem;background:rgba(42,157,143,0.06);border-radius:8px">
-              <div style="font-size:0.7rem;color:var(--muted);margin-bottom:0.2rem">GASTOS</div>
+              <div style="font-size:0.7rem;color:var(--muted);margin-bottom:0.2rem">GASTOS FIJOS</div>
               <div style="font-weight:700;color:var(--navy)">${fmtK(p.projExpenses)}</div>
             </div>
-            <div style="text-align:center;padding:0.6rem;background:${p.projProfit>=0?'rgba(82,214,138,0.1)':'rgba(229,115,115,0.1)'};border-radius:8px">
+            <div style="text-align:center;padding:0.6rem;background:rgba(42,157,143,0.06);border-radius:8px">
+              <div style="font-size:0.7rem;color:var(--muted);margin-bottom:0.2rem">COSTO PRODUCTOS</div>
+              <div style="font-weight:700;color:var(--navy)">${p.projectionVersion===2?fmtK(p.projCogs):'Sin calcular'}</div>
+            </div>
+            <div style="text-align:center;padding:0.6rem;background:${p.projectionVersion!==2?'rgba(42,157,143,0.06)':p.projProfit>=0?'rgba(82,214,138,0.1)':'rgba(229,115,115,0.1)'};border-radius:8px">
               <div style="font-size:0.7rem;color:var(--muted);margin-bottom:0.2rem">GANANCIA</div>
-              <div style="font-weight:700;color:${p.projProfit>=0?'var(--teal)':'#e57373'}">${fmtK(p.projProfit)}</div>
+              <div style="font-weight:700;color:${p.projectionVersion!==2?'var(--muted)':p.projProfit>=0?'var(--teal)':'#e57373'}">${p.projectionVersion===2?fmtK(p.projProfit):'Por recalcular'}</div>
             </div>
             <div style="text-align:center;padding:0.6rem;background:rgba(42,157,143,0.06);border-radius:8px">
               <div style="font-size:0.7rem;color:var(--muted);margin-bottom:0.2rem">ROI</div>
-              <div style="font-weight:700;color:var(--navy)">${p.roi}%</div>
+              <div style="font-weight:700;color:var(--navy)">${p.projectionVersion!==2?'Por recalcular':p.roi===null?'No aplica':p.roi+'%'}</div>
             </div>
           </div>
         </div>`).join('')}
@@ -2557,52 +2591,43 @@ function setProj(days){
 function renderProjection(){
   const el=document.getElementById('projectionResult');
   if(!el) return;
-  const daysVal=document.getElementById('projPeriod')?.value;
-  const days=parseInt(daysVal);
+  const days=Number(document.getElementById('projPeriod')?.value);
   // Si no hay días escritos, mostrar mensaje vacío
-  if(!daysVal||isNaN(days)||days<=0){
+  if(!Number.isSafeInteger(days)||days<=0){
     el.innerHTML=`<div style="text-align:center;color:var(--muted);padding:1.5rem;font-size:0.9rem">Escribe cuántos días quieres proyectar o elige una opción rápida arriba.</div>`;
     return;
   }
-  // Calcular promedio diario de ventas de los últimos días reales
-  const totalDays=Math.max(G.history?.length||1,1);
-  const totalSales=(G.sales||[]).reduce((a,s)=>a+s.total,0)+(G.todayIncome||0);
-  const avgDailySales=totalSales/totalDays;
-  // Permitir que el usuario ajuste el promedio
-  const inputVal=parseMoneyInput(document.getElementById('projSales'));
-  const dailySales=(inputVal>0)?inputVal:avgDailySales;
-  // Si no hay placeholder aún, poner el calculado
-  const projInput=document.getElementById('projSales');
-  if(projInput&&!projInput.value&&avgDailySales>0){
-    projInput.placeholder=`Promedio actual: ${fmt(Math.round(avgDailySales))}/día`;
+  const result=calculateProjection(days);
+  if(!result){
+    el.innerHTML='<div style="padding:1rem;color:var(--muted)">Registra un producto con precio y costo para estimar la ganancia de estas ventas.</div>';
+    return;
   }
-  const dailyExpenses=G.expenses||0;
-  const projIncome=dailySales*days;
-  const projExpenses=dailyExpenses*days;
-  const projProfit=projIncome-projExpenses;
-  const projRoi=projExpenses>0?((projProfit/projExpenses)*100).toFixed(1):0;
+  const {dailySales,avgDailySales,manual,dailyExpenses,dailyCogs,costRate,costSource,projIncome,projCogs,projExpenses,projProfit,roi:projRoi}=result;
+  const projInput=document.getElementById('projSales');
+  if(projInput&&!projInput.value) projInput.placeholder=`Promedio actual: ${fmt(Math.round(avgDailySales))}/día`;
   const isPositive=projProfit>=0;
   // Hitos mensuales
-  const milestones=[30,60,90,180,365].filter(d=>d<=days);
+  const milestones=[...new Set([30,60,90,180,365].filter(d=>d<days).concat(days))];
   el.innerHTML=`
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1rem;margin-bottom:1.5rem">
       <div class="report-sum-card"><div class="rs-label">Ingresos proyectados</div><div class="rs-value">${fmtK(projIncome)}</div></div>
-      <div class="report-sum-card"><div class="rs-label">Gastos proyectados</div><div class="rs-value">${fmtK(projExpenses)}</div></div>
+      <div class="report-sum-card"><div class="rs-label">Costo de productos proyectado</div><div class="rs-value">${fmtK(projCogs)}</div></div>
+      <div class="report-sum-card"><div class="rs-label">Gastos fijos proyectados</div><div class="rs-value">${fmtK(projExpenses)}</div></div>
       <div class="report-sum-card" style="background:${isPositive?'linear-gradient(135deg,#1D6B4E,#2A9D8F)':'linear-gradient(135deg,#8B2020,#c0392b)'}">
         <div class="rs-label">Ganancia proyectada</div>
         <div class="rs-value">${fmtK(projProfit)}</div>
       </div>
-      <div class="report-sum-card"><div class="rs-label">ROI proyectado</div><div class="rs-value">${projRoi}%</div></div>
+      <div class="report-sum-card"><div class="rs-label">ROI proyectado</div><div class="rs-value">${projRoi===null?'No aplica':projRoi+'%'}</div></div>
     </div>
     <div style="background:rgba(42,157,143,0.06);border:1.5px solid var(--border-card);border-radius:12px;padding:1.2rem;margin-bottom:1rem">
-      <div style="font-weight:600;color:var(--navy);margin-bottom:0.8rem">Proyección día a día — cada ${days<=60?'semana':'mes'}</div>
+      <div style="font-weight:600;color:var(--navy);margin-bottom:0.8rem">Ganancia estimada por período</div>
       <div style="display:flex;flex-wrap:wrap;gap:0.6rem">
         ${milestones.map(m=>{
           const inc=dailySales*m;
-          const exp=dailyExpenses*m;
+          const exp=(dailyExpenses+dailyCogs)*m;
           const prof=inc-exp;
           return `<div style="background:white;border:1px solid var(--border-card);border-radius:10px;padding:0.6rem 1rem;min-width:130px">
-            <div style="font-size:0.72rem;color:var(--muted);margin-bottom:0.3rem">A ${m===30?'1 mes':m===60?'2 meses':m===90?'3 meses':m===180?'6 meses':'1 año'}</div>
+            <div style="font-size:0.72rem;color:var(--muted);margin-bottom:0.3rem">A ${m===30?'1 mes':m===60?'2 meses':m===90?'3 meses':m===180?'6 meses':m===365?'1 año':m+' días'}</div>
             <div style="font-weight:700;color:${prof>=0?'var(--teal)':'#e57373'};font-size:1rem">${fmtK(prof)}</div>
             <div style="font-size:0.72rem;color:var(--muted)">${fmtK(inc)} en ventas</div>
           </div>`;
@@ -2610,8 +2635,8 @@ function renderProjection(){
       </div>
     </div>
     <div style="font-size:0.8rem;color:var(--muted);background:#fff8e1;border:1px solid #ffe082;border-radius:8px;padding:0.8rem">
-      Esta proyección se calcula con base en tu promedio de ventas diarias de ${fmt(Math.round(dailySales))}. 
-      ${avgDailySales===0?'Registra ventas primero para obtener un promedio real.':'Los resultados son estimados — pueden variar según tus ventas reales futuras.'}
+      Ventas diarias ${manual?'que escribiste':'promedio registrado'}: ${fmt(dailySales)}. Costo estimado de la mercancía: ${costRate===null?'sin ventas':(costRate*100).toFixed(1)+'% de las ventas, según '+costSource}.
+      La ganancia estimada resta ese costo y los gastos fijos actuales. No incluye insumos adicionales aún no previstos. Los resultados pueden variar según lo que vendas y gastes.
     </div>`;
 }
 
@@ -2652,7 +2677,7 @@ function clearDateRange(){
 function getHistoryInPeriod(){
   if(reportDateRange){
     const fromTs=new Date(reportDateRange.from+'T00:00:00').getTime();
-    const toTs=new Date(reportDateRange.to+'T23:59:59').getTime();
+    const toTs=new Date(reportDateRange.to+'T23:59:59.999').getTime();
     return G.history.filter(h=>{
       const t=new Date(h.closedAt||0).getTime();
       return t>=fromTs&&t<=toTs;
@@ -2666,7 +2691,7 @@ function getHistoryInPeriod(){
 function getSalesInPeriod(){
   if(reportDateRange){
     const fromTs=new Date(reportDateRange.from+'T00:00:00').getTime();
-    const toTs=new Date(reportDateRange.to+'T23:59:59').getTime();
+    const toTs=new Date(reportDateRange.to+'T23:59:59.999').getTime();
     return G.sales.filter(s=>{
       const t=new Date(s.createdAt||0).getTime();
       return t>=fromTs&&t<=toTs;
@@ -2692,14 +2717,29 @@ function reportCardHTML(key,label,value,valueColor,detailHTML){
     ${isOpen?`<div class="rs-detail">${detailHTML}</div>`:''}
   </div>`;
 }
+function getSaleTotals(sales){
+  return sales.reduce((sum,s)=>{
+    sum.revenue+=Number(s.revenue??s.total??0);
+    sum.cogs+=Number(s.cogs??((s.unitCost??0)*(s.qty??0)));
+    return sum;
+  },{revenue:0,cogs:0});
+}
+function getInitialCapital(){
+  return Number(G.capitalInicial??G.capital??0);
+}
+function getReturnOnCapital(profit){
+  const initial=getInitialCapital();
+  return initial>0?+(profit/initial*100).toFixed(1):null;
+}
+function getReportMetrics(){
+  const sales=getSalesInPeriod(), periodHistory=getHistoryInPeriod();
+  const {revenue:totalIncome,cogs:totalCOGS}=getSaleTotals(sales);
+  const totalExpenses=periodHistory.reduce((a,h)=>a+(h.operatingExpenses??h.expense??0),0);
+  const grossProfit=totalIncome-totalCOGS, netProfit=grossProfit-totalExpenses;
+  return {sales,periodHistory,totalIncome,totalCOGS,totalExpenses,grossProfit,netProfit,roi:getReturnOnCapital(netProfit)};
+}
 function renderReportes(){
-  const sales=getSalesInPeriod();
-  const periodHistory=getHistoryInPeriod();
-  const totalIncome=sales.reduce((a,s)=>a+(s.revenue||s.total||0),0);
-  const totalCOGS=sales.reduce((a,s)=>a+(s.cogs||(s.unitCost||0)*(s.qty||0)),0);
-  const totalExpenses=periodHistory.reduce((a,h)=>a+(h.operatingExpenses||h.expense||0),0);
-  const grossProfit=totalIncome-totalCOGS;
-  const netProfit=grossProfit-totalExpenses;
+  const {sales,totalIncome,totalCOGS,totalExpenses,grossProfit,netProfit}=getReportMetrics();
   document.getElementById('reportSummary').innerHTML=
     reportCardHTML('ingresos','Total vendido',fmtK(totalIncome),null,
       `Es todo el dinero que te pagaron los clientes por lo que vendiste, sin quitarle nada todavía — ni lo que te costó, ni los gastos del negocio.<br><br>En este período vendiste un total de <strong>${fmt(totalIncome)}</strong> en ${sales.length} venta(s).`)
@@ -2714,8 +2754,7 @@ function renderReportes(){
     + reportCardHTML('ventas','Número de ventas',sales.length,null,
       `Es cuántas veces registraste una venta en "Ventas" — no cuántas unidades vendiste. Por ejemplo, si vendiste 5 gorras en una sola venta, eso cuenta como 1, no como 5.<br><br>En este período registraste <strong>${sales.length}</strong> venta(s).`);
   document.getElementById('reportTable').innerHTML=`<thead><tr><th>Día</th><th>Producto</th><th>Cant.</th><th>Ingresos</th><th>Costo</th><th>Utilidad bruta</th></tr></thead><tbody>${sales.length?sales.map(s=>{
-    const rev=s.revenue||s.total||0;
-    const cgs=s.cogs||(s.unitCost||0)*(s.qty||0);
+    const {revenue:rev,cogs:cgs}=getSaleTotals([s]);
     const gp=rev-cgs;
     return `<tr><td>Día ${s.day}</td><td>${escapeHTML(s.product||s.name||'')}</td><td>${s.qty}</td><td>${fmt(rev)}</td><td>${fmt(cgs)}</td><td style="color:${gp>=0?'var(--teal)':'#e57373'}">${fmt(gp)}</td></tr>`;
   }).join(''):'<tr><td colspan="6" style="text-align:center;color:#999;padding:1.5rem">No hay ventas en este período</td></tr>'}</tbody>`;
@@ -2732,8 +2771,7 @@ function downloadCSV(){
   const bom='\uFEFF'; // UTF-8 BOM para Excel
   const header='Día,Producto,Cantidad,Unidad,Ingresos,Costo ventas,Utilidad bruta\n';
   const rows=sales.map(s=>{
-    const rev=s.revenue||s.total||0;
-    const cogs=s.cogs||(s.unitCost||0)*(s.qty||0);
+    const {revenue:rev,cogs}=getSaleTotals([s]);
     const gp=rev-cogs;
     return [s.day,csvEscape(s.product||s.name||''),s.qty,csvEscape(s.unit||'unidad'),rev,cogs,gp].join(',');
   }).join('\n');
@@ -2749,28 +2787,24 @@ function downloadCSV(){
 }
 
 function downloadPDF(){
-  const sales=getSalesInPeriod();
-  const totalIncome=sales.reduce((a,s)=>a+s.total,0);
-  const periodHistory=getHistoryInPeriod();
+  const {sales,periodHistory,totalIncome,totalCOGS,totalExpenses,grossProfit,netProfit:profit,roi}=getReportMetrics();
   const daysInPeriod=periodHistory.length;
-  const totalExpenses=periodHistory.reduce((a,h)=>a+(h.operatingExpenses||h.expense||0),0);
-  const profit=totalIncome-totalExpenses;
-  const roi=totalExpenses>0?((profit/totalExpenses)*100).toFixed(1):0;
-  const bizName=G._bizDef?.name||BUSINESSES[G.type]?.name||G.type||'Mi negocio';
+  const bizName=escapeHTML(G._bizDef?.name||BUSINESSES[G.type]?.name||G.type||'Mi negocio');
   const created=G.createdAt?new Date(G.createdAt).toLocaleDateString('es-CO',{year:'numeric',month:'long',day:'numeric'}):'No registrado';
-  const capitalInicial=G.capitalInicial||G.capital||0;
+  const capitalInicial=getInitialCapital();
   const periodLabel=reportDateRange
     ?`Del ${new Date(reportDateRange.from+'T00:00:00').toLocaleDateString('es-CO',{day:'numeric',month:'long',year:'numeric'})} al ${new Date(reportDateRange.to+'T00:00:00').toLocaleDateString('es-CO',{day:'numeric',month:'long',year:'numeric'})}`
     :(reportPeriod===9999?'Todo el tiempo':`Últimos ${reportPeriod} días`);
   const today=new Date().toLocaleDateString('es-CO',{year:'numeric',month:'long',day:'numeric'});
 
   // Agrupar ventas por producto
-  const byProduct={};
+  const byProduct=Object.create(null);
   sales.forEach(s=>{
-    if(!byProduct[s.product]) byProduct[s.product]={qty:0,total:0,count:0};
-    byProduct[s.product].qty+=s.qty;
-    byProduct[s.product].total+=s.total;
-    byProduct[s.product].count++;
+    const name=s.product||s.name||'Producto';
+    if(!byProduct[name]) byProduct[name]={qty:0,total:0,count:0};
+    byProduct[name].qty+=s.qty;
+    byProduct[name].total+=Number(s.revenue??s.total??0);
+    byProduct[name].count++;
   });
   const topProduct=Object.entries(byProduct).sort((a,b)=>b[1].total-a[1].total)[0];
 
@@ -2787,7 +2821,7 @@ function downloadPDF(){
   .header-right{text-align:right;font-size:0.85rem;color:#5a7a6a;}
   .header-right strong{display:block;font-size:1rem;color:#1D4E6B;margin-bottom:0.3rem;}
   .section-title{font-size:1rem;font-weight:700;color:#1D4E6B;border-left:4px solid #2A9D8F;padding-left:0.8rem;margin:1.8rem 0 1rem;}
-  .summary-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin-bottom:1.5rem;}
+  .summary-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0.75rem;margin-bottom:1.5rem;}
   .summary-card{background:#f0fdf6;border:1.5px solid #3EC9A7;border-radius:10px;padding:1rem;text-align:center;}
   .summary-card .label{font-size:0.7rem;color:#5a7a6a;text-transform:uppercase;letter-spacing:1px;margin-bottom:0.4rem;}
   .summary-card .value{font-size:1.4rem;font-weight:700;color:#1D4E6B;}
@@ -2844,6 +2878,16 @@ function downloadPDF(){
       <div class="sub">${sales.length} ventas registradas</div>
     </div>
     <div class="summary-card">
+      <div class="label">Costo de productos vendidos</div>
+      <div class="value">${fmt(totalCOGS)}</div>
+      <div class="sub">Lo que costó la mercancía vendida</div>
+    </div>
+    <div class="summary-card">
+      <div class="label">Ganancia antes de gastos</div>
+      <div class="value ${grossProfit>=0?'positive':'negative'}">${fmt(grossProfit)}</div>
+      <div class="sub">Ventas menos costo de productos</div>
+    </div>
+    <div class="summary-card">
       <div class="label">Gastos operativos</div>
       <div class="value">${fmt(totalExpenses)}</div>
       <div class="sub">${daysInPeriod} día(s) cerrados en este período</div>
@@ -2855,13 +2899,13 @@ function downloadPDF(){
     </div>
     <div class="summary-card">
       <div class="label">ROI estimado</div>
-      <div class="value ${parseFloat(roi)>=0?'positive':'negative'}">${roi}%</div>
-      <div class="sub">Retorno sobre inversión</div>
+      <div class="value ${roi===null?'':roi>=0?'positive':'negative'}">${roi===null?'No aplica':roi+'%'}</div>
+      <div class="sub">Utilidad neta ÷ capital inicial</div>
     </div>
   </div>
 
   ${topProduct?`<div class="highlight">
-    <div><h4>Producto más vendido del período</h4><div class="big">${topProduct[0]}</div></div>
+    <div><h4>Producto más vendido del período</h4><div class="big">${escapeHTML(topProduct[0])}</div></div>
     <div style="text-align:right"><h4>Total generado</h4><div class="big">${fmt(topProduct[1].total)}</div></div>
     <div style="text-align:right"><h4>Unidades vendidas</h4><div class="big">${topProduct[1].qty}</div></div>
   </div>`:''}
@@ -2871,7 +2915,7 @@ function downloadPDF(){
     <thead><tr><th>Producto</th><th>Veces vendido</th><th>Unidades totales</th><th>Total generado</th></tr></thead>
     <tbody>
       ${Object.entries(byProduct).sort((a,b)=>b[1].total-a[1].total).map(([prod,data])=>`
-        <tr><td>${prod}</td><td>${data.count}</td><td>${data.qty}</td><td>${fmt(data.total)}</td></tr>
+        <tr><td>${escapeHTML(prod)}</td><td>${data.count}</td><td>${data.qty}</td><td>${fmt(data.total)}</td></tr>
       `).join('')}
       <tr class="total-row"><td>TOTAL</td><td>${sales.length}</td><td>${sales.reduce((a,s)=>a+s.qty,0)}</td><td>${fmt(totalIncome)}</td></tr>
     </tbody>
@@ -2879,11 +2923,14 @@ function downloadPDF(){
 
   <div class="section-title">Detalle de todas las ventas</div>
   <table>
-    <thead><tr><th>Día</th><th>Producto</th><th>Cantidad</th><th>Total</th></tr></thead>
+    <thead><tr><th>Día</th><th>Producto</th><th>Cantidad</th><th>Ingresos</th><th>Costo</th><th>Ganancia antes de gastos</th></tr></thead>
     <tbody>
-      ${sales.length?sales.map(s=>`<tr><td>Día ${s.day}</td><td>${s.product}</td><td>${s.qty}</td><td>${fmt(s.total)}</td></tr>`).join('')
-      :'<tr><td colspan="4" style="text-align:center;color:#999;padding:1.5rem">No hay ventas en este período</td></tr>'}
-      ${sales.length?`<tr class="total-row"><td colspan="3">TOTAL DEL PERÍODO</td><td>${fmt(totalIncome)}</td></tr>`:''}
+      ${sales.length?sales.map(s=>{
+        const {revenue,cogs}=getSaleTotals([s]);
+        return `<tr><td>Día ${s.day}</td><td>${escapeHTML(s.product||s.name||'')}</td><td>${s.qty}</td><td>${fmt(revenue)}</td><td>${fmt(cogs)}</td><td>${fmt(revenue-cogs)}</td></tr>`;
+      }).join('')
+      :'<tr><td colspan="6" style="text-align:center;color:#999;padding:1.5rem">No hay ventas en este período</td></tr>'}
+      ${sales.length?`<tr class="total-row"><td colspan="3">TOTAL DEL PERÍODO</td><td>${fmt(totalIncome)}</td><td>${fmt(totalCOGS)}</td><td>${fmt(grossProfit)}</td></tr>`:''}
     </tbody>
   </table>
 
@@ -2984,69 +3031,7 @@ function getBotResponse(msg){
 4. Escribe el nombre de tu negocio, qué tipo es (peluquería, restaurante, etc.), el dinero con el que empiezas y tus productos o servicios.
 5. Haz clic en "Crear negocio" y listo.
 
-Tu negocio quedará guardado y podrás simularlo cuando quieras.`;
-
-  // Cómo registrar una venta
-  if((m.includes('como')||m.includes('donde')||m.includes('donde'))&&(m.includes('vend')||m.includes('registro')||m.includes('venta')))
-    return `Para registrar una venta es muy sencillo:
-
-1. En el menú de la izquierda haz clic en "Ventas".
-2. Selecciona el producto que vendiste.
-3. Escribe la cantidad que vendiste.
-4. Haz clic en "Confirmar venta".
-
-El dinero se suma automáticamente a tu capital y el inventario se descuenta solo. Además puedes deshacer una venta si te equivocas, con el botón ↩ que aparece al lado de cada venta.`;
-
-  // Ver ventas del día / cuánto vendí hoy
-  if((m.includes('hoy')||m.includes('dia')||m.includes('vendi'))&&(m.includes('cuanto')||m.includes('vend')||m.includes('vendido')))
-    return `Hoy llevas ${fmt(hoy)} en ventas. Puedes ver el detalle de todo lo que vendiste hoy en la sección "Ventas" — ahí aparece cada producto vendido con la cantidad y el valor.`;
-
-  // Cuánto llevo vendido en total
-  if(m.includes('total')&&m.includes('vend')||m.includes('cuanto llevo'))
-    return `En total llevas ${fmt(ts)} en ventas con ${G.sales?.length||0} transacciones registradas. Hoy llevas ${fmt(hoy)}. ${profit>0?`Tu ganancia actual es de ${fmt(profit)} — ¡vas muy bien!`:`Aún estás cubriendo los gastos iniciales.`}`;
-
-  // Ventas en general
-  if(m.includes('venta')||m.includes('vendi')||m.includes('ingreso'))
-    return `Llevas ${fmt(ts)} en ventas totales con ${G.sales?.length||0} ventas. Hoy llevas ${fmt(hoy)}. Para registrar una venta nueva ve a "Ventas" en el menú de la izquierda.`;
-
-  // Inventario / productos / stock
-  if(m.includes('inventario')||m.includes('stock')||m.includes('producto')||m.includes('cuantos')||m.includes('mercancia'))
-    return bajo.length
-      ?`Tienes ${bajo.length} producto(s) con poco stock: ${bajo.map(p=>p.name).join(', ')}. Te recomiendo reponerlos pronto. Ve a "Inventario" → "Reponer productos" para comprar más.`
-      :`Tu inventario está en buen estado. Tienes ${G.products?.reduce((a,p)=>a+p.stock,0)||0} unidades disponibles en total. Si quieres agregar un producto nuevo, ve a "Inventario" → "Agregar nuevo producto".`;
-
-  // Agregar producto
-  if((m.includes('agregar')||m.includes('añadir')||m.includes('nuevo'))&&m.includes('producto'))
-    return `Para agregar un producto nuevo:
-
-1. Ve a "Inventario" en el menú de la izquierda.
-2. Busca la sección "Agregar nuevo producto".
-3. Escribe el nombre, el precio al que lo vendes, lo que te costó, la cantidad que tienes y la unidad (unidad, kg, metro, etc.).
-4. Haz clic en "Agregar producto".
-
-Aparece de inmediato en tu inventario y en la lista de productos para vender.`;
-
-  // Dinero / capital / plata
-  if(m.includes('dinero')||m.includes('capital')||m.includes('plata')||m.includes('cuanto tengo')||m.includes('saldo'))
-    return `Ahora mismo tienes ${fmt(capital)} disponibles en tu negocio "${negocio}". ${capital<50000?'Está un poco bajo — trata de vender más y controlar los gastos.':'Tienes buen capital para seguir operando.'} Este valor cambia cada vez que registras una venta o compras inventario.`;
-
-  // Ganancias / pérdidas
-  if(m.includes('ganancia')||m.includes('perdida')||m.includes('perdiendo')||m.includes('ganando')||m.includes('utilidad')||m.includes('resultado'))
-    return profit>0
-      ?`Tu negocio está ganando. La ganancia actual es de ${fmt(profit)} — llevas ${fmt(ts)} en ventas y ${fmt(te)} en gastos. ¡Sigue así!`
-      :`Actualmente llevas ${fmt(Math.abs(profit))} de pérdida. Has vendido ${fmt(ts)} pero tus gastos acumulados son ${fmt(te)}. Intenta vender más o reducir los gastos fijos.`;
-
-  // Gastos fijos
-  if((m.includes('gasto')||m.includes('fijo')||m.includes('costo'))&&!m.includes('insumo')&&!m.includes('reponer')&&!m.includes('se acab'))
-    return `Tienes dos tipos de gastos: los fijos (arriendo, servicios, internet) — hoy son ${fmt(G.expenses||0)} por día y se descuentan solos cuando cierras el día — y los insumos (cosas que se te acaban, como materia prima o empaques), que solo se descuentan cuando tú das clic en "Reponer" desde Inventario. Si el arriendo o los servicios te suben, ve a "Inventario" → "Gastos fijos mensuales de tu negocio" y edítalos ahí. Llevas ${fmt(te)} en gastos acumulados en total.`;
-
-  // Insumos / reponer cosas que se acaban
-  if(m.includes('insumo')||m.includes('reponer')||m.includes('se acab')||m.includes('se me acabaron')||(m.includes('comprar')&&(m.includes('mas')||m.includes('otra vez'))))
-    return `Para los insumos que se te acaban (como materia prima, empaques o cualquier cosa que compraste al crear el negocio), ve a "Inventario" → "Insumos operativos". Ahí ves cada insumo con un botón "🔁 Reponer": al darle clic se descuenta el costo de tu capital en ese momento, tal como pasaría en la vida real. También puedes agregar insumos nuevos que no habías registrado antes.`;
-
-  // Cerrar el día / avanzar día
-  if(m.includes('cerrar el dia')||m.includes('avanzar')||m.includes('siguiente dia')||m.includes('pasar dia'))
-    return `Para cerrar el día de hoy haz clic en el botón "Cerrar el día de hoy" en el panel principal o en el menú lateral. Te va a preguntar si hoy gastaste lo de siempre (${fmt(G.expenses||0)}), nada, u otro monto distinto — así se ajusta a días donde el gasto varía. Después empieza un día nuevo. Si te equivocas, puedes deshacer el último día con el botón "↩ Deshacer último día".`;
+${currentUser?.uid==='demo'?'En modo demo el progreso no se guardará.':'Tu negocio quedará guardado y podrás simularlo cuando quieras.'}`;
 
   // Deshacer
   if(m.includes('deshacer')||m.includes('equivoque')||m.includes('error')||m.includes('borrar venta'))
@@ -3067,11 +3052,78 @@ El PDF incluye resumen financiero, ventas por producto, detalle día a día y tu
 
   // Proyecciones
   if(m.includes('proyecto')||m.includes('proyeccion')||m.includes('futuro')||m.includes('cuanto ganaria')||m.includes('si vendo'))
-    return `En la sección "Reportes" hay una parte de "Proyección de ganancias". Ahí puedes escribir cuántos días quieres proyectar (15, 30, 90 días, lo que quieras) y el sistema calcula cuánto ganarías si sigues vendiendo igual. También puedes guardar distintos escenarios para compararlos.`;
+    return `En la sección "Reportes" hay una parte de "Proyección de ganancias". Ahí puedes escribir cuántos días quieres proyectar (15, 30, 90 días, lo que quieras) y el sistema estima cuánto ganarías después del costo de los productos y los gastos fijos. Los resultados pueden cambiar según lo que vendas y gastes. También puedes guardar distintos escenarios para compararlos.`;
+
+  // Cerrar el día / avanzar día
+  if(m.includes('cerrar el dia')||m.includes('avanzar')||m.includes('siguiente dia')||m.includes('pasar dia'))
+    return `Para cerrar el día de hoy haz clic en el botón "Cerrar el día de hoy" en el panel principal o en el menú lateral. Te va a preguntar si hoy gastaste lo de siempre (${fmt(G.expenses||0)}), nada, u otro monto distinto — así se ajusta a días donde el gasto varía. Después empieza un día nuevo. Si te equivocas, puedes deshacer el último día con el botón "↩ Deshacer último día".`;
+
+  // Agregar producto
+  if((m.includes('agregar')||m.includes('anadir')||m.includes('nuevo'))&&m.includes('producto'))
+    return `Para agregar un producto nuevo:
+
+1. Ve a "Inventario" en el menú de la izquierda.
+2. Busca la sección "Agregar nuevo producto".
+3. Escribe el nombre, el precio al que lo vendes, lo que te costó, la cantidad que tienes y la unidad (unidad, kg, metro, etc.).
+4. Haz clic en "Agregar producto".
+
+Aparece de inmediato en tu inventario y en la lista de productos para vender.`;
+
+  // Reponer productos del catálogo
+  if((m.includes('reponer')||m.includes('comprar'))&&(m.includes('producto')||m.includes('inventario')||m.includes('mercancia')))
+    return `En el menú "Inventario", busca "Reponer productos", elige el producto, escribe la cantidad y confirma la compra. El costo se resta de tu dinero disponible y aumenta el inventario.`;
+
+  // Insumos / reponer cosas que se acaban
+  if(m.includes('insumo')||(m.includes('reponer')&&!m.includes('producto')&&!m.includes('inventario'))||m.includes('se acab')||m.includes('se me acabaron')||(m.includes('comprar')&&(m.includes('mas')||m.includes('otra vez'))))
+    return `Para los insumos que se te acaban (como materia prima, empaques o cualquier cosa que compraste al crear el negocio), ve a "Inventario" → "Insumos operativos". Ahí ves cada insumo con un botón "🔁 Reponer": al darle clic se descuenta el costo de tu capital en ese momento, tal como pasaría en la vida real. También puedes agregar insumos nuevos que no habías registrado antes.`;
+
+  // Cómo registrar una venta
+  if((m.includes('como')||m.includes('donde'))&&(/registr|anotar|hacer|confirmar|agregar/.test(m)||/como vend/.test(m))&&/vent|vend/.test(m))
+    return `Para registrar una venta es muy sencillo:
+
+1. En el menú de la izquierda haz clic en "Ventas".
+2. Selecciona el producto que vendiste.
+3. Escribe la cantidad que vendiste.
+4. Agrega el producto al carrito y, cuando termines, haz clic en "Confirmar venta".
+
+El dinero se suma automáticamente a tu capital y el inventario se descuenta solo. Además puedes deshacer una venta si te equivocas, con el botón ↩ que aparece al lado de cada venta.`;
+
+  // Ganancias / pérdidas
+  if(m.includes('ganancia')||m.includes('perdida')||m.includes('perdiendo')||m.includes('ganando')||m.includes('utilidad')||m.includes('resultado')||m.includes('cuanto gane')||m.includes('cuanto he ganado'))
+    return profit>0
+      ?`Tu negocio está ganando. La ganancia actual es de ${fmt(profit)} — llevas ${fmt(ts)} en ventas y ${fmt(met.totalCOGS||0)} en costo de productos y ${fmt(te)} en gastos del negocio. ¡Sigue así!`
+      :profit===0?`Por ahora no tienes ganancia ni pérdida: tus ingresos, costos y gastos se equilibran.`
+      :`Actualmente llevas ${fmt(Math.abs(profit))} de pérdida. Has vendido ${fmt(ts)} pero el costo de los productos es ${fmt(met.totalCOGS||0)} y los gastos acumulados son ${fmt(te)}. Intenta vender más o reducir los gastos fijos.`;
+
+  // Ver ventas del día / cuánto vendí hoy
+  if(/\b(hoy|este dia|dia de hoy|ventas del dia)\b/.test(m)&&/\b(vent[a-z]*|vend[a-z]*|ingresos?)\b/.test(m))
+    return `Hoy llevas ${fmt(hoy)} en ventas. Puedes ver el detalle de todo lo que vendiste hoy en la sección "Ventas" — ahí aparece cada producto vendido con la cantidad y el valor.`;
+
+  // Cuánto llevo vendido en total
+  if(/\b(vent[a-z]*|vend[a-z]*|ingresos?)\b/.test(m)&&(m.includes('total')||m.includes('llevo')||m.includes('acumulad')||m.includes('cuanto')))
+    return `En total llevas ${fmt(ts)} en ventas con ${G.sales?.length||0} transacciones registradas. Hoy llevas ${fmt(hoy)}. ${profit>0?`Tu ganancia actual es de ${fmt(profit)}.`:profit<0?`Tu pérdida actual es de ${fmt(Math.abs(profit))}.`:'Por ahora no tienes ganancia ni pérdida.'}`;
+
+  // Gastos fijos
+  if((m.includes('gasto')||m.includes('fijo')||m.includes('costo'))&&!m.includes('insumo')&&!m.includes('reponer')&&!m.includes('se acab'))
+    return `Tienes dos tipos de gastos: los fijos (arriendo, servicios, internet) — hoy son ${fmt(G.expenses||0)} por día y se descuentan solos cuando cierras el día — y los insumos (cosas que se te acaban, como materia prima o empaques), que solo se descuentan cuando tú das clic en "Reponer" desde Inventario. Si el arriendo o los servicios te suben, ve a "Inventario" → "Gastos fijos mensuales de tu negocio" y edítalos ahí. Llevas ${fmt(te)} en gastos acumulados en total.`;
 
   // Mi negocio / información
-  if(m.includes('mi negocio')||m.includes('informacion')||m.includes('capital inicial')||m.includes('cuando empece')||m.includes('cuando cree'))
+  if((m.includes('mi negocio')&&(m.includes('informacion')||m.includes('datos')))||m.includes('informacion')||m.includes('capital inicial')||m.includes('cuando empece')||m.includes('cuando cree'))
     return `Para ver la información de tu negocio ve a "Mi negocio" en el menú lateral. Ahí puedes ver: nombre del negocio, fecha en que lo creaste, capital con el que empezaste, gastos fijos diarios y cuántos productos tienes.`;
+
+  // Dinero / capital / plata
+  if(m.includes('dinero')||m.includes('capital')||m.includes('plata')||m.includes('cuanto tengo')||m.includes('saldo'))
+    return `Ahora mismo tienes ${fmt(capital)} disponibles en tu negocio "${negocio}". ${capital<50000?'Está un poco bajo — trata de vender más y controlar los gastos.':'Tienes buen capital para seguir operando.'} Este valor cambia cada vez que registras una venta o compras inventario.`;
+
+  // Ventas en general
+  if(/\b(vent[a-z]*|vend[a-z]*|ingresos?)\b/.test(m))
+    return `Llevas ${fmt(ts)} en ventas totales con ${G.sales?.length||0} registro(s) de venta. Hoy llevas ${fmt(hoy)}. Para registrar una venta nueva ve a "Ventas" en el menú de la izquierda.`;
+
+  // Inventario / productos / stock
+  if(m.includes('inventario')||m.includes('stock')||m.includes('producto')||m.includes('mercancia'))
+    return bajo.length
+      ?`Tienes ${bajo.length} producto(s) con poco stock: ${bajo.map(p=>p.name).join(', ')}. Te recomiendo reponerlos pronto. Ve a "Inventario" → "Reponer productos" para comprar más.`
+      :`Tu inventario está en buen estado. Tienes ${G.products?.reduce((a,p)=>a+p.stock,0)||0} unidades disponibles en total. Si quieres agregar un producto nuevo, ve a "Inventario" → "Agregar nuevo producto".`;
 
   // Logros / retos
   if(m.includes('logro')||m.includes('reto')||m.includes('premio')||m.includes('medalla'))
@@ -3079,7 +3131,7 @@ El PDF incluye resumen financiero, ventas por producto, detalle día a día y tu
 
   // Cambiar negocio
   if(m.includes('cambiar')||(m.includes('otro')&&m.includes('negocio')))
-    return `Para cambiar de negocio haz clic en "Cambiar negocio" en el menú lateral. Tu progreso se guarda automáticamente. Cuando vuelvas a ese negocio, va a estar exactamente donde lo dejaste.`;
+    return `Para cambiar de negocio haz clic en "Cambiar negocio" en el menú lateral. ${currentUser?.uid==='demo'?'Recuerda que en modo demo el progreso no se guarda.':'Tu progreso se guarda automáticamente. Cuando vuelvas a ese negocio, podrás continuar donde lo dejaste.'}`;
 
   // Qué es BizWorld / cómo funciona
   if(m.includes('bizworld')||m.includes('como funciona')||m.includes('que es esto')||m.includes('para que sirve'))
